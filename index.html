@@ -610,7 +610,7 @@
     <form class="lock-card" id="unlockForm">
       <div class="lock-icon">🔒</div>
       <h1 class="lock-title">私密相册</h1>
-      <p class="lock-sub">内容已端到端加密，请输入访问密码查看全部高清照片与 1080P 视频</p>
+      <p class="lock-sub">请输入访问密码查看全部高清照片与 1080P 视频（极速免加密直连版）</p>
       <div class="input-row">
         <input type="password" id="passInput" placeholder="输入访问密码" autocomplete="current-password" required />
         <button type="button" class="toggle-vis" id="toggleVis" aria-label="显示或隐藏密码">👁</button>
@@ -688,13 +688,19 @@
       let searchTerm = "";
       let currentIndex = -1;
       let touchStartX = 0;
-      let activeFullUrl = null;
-      let activeAbort = null;
+      let renderToken = 0;
 
-      const thumbCache = new Map();
-      const thumbQueue = [];
-      const queuedSet = new Set();
-      let activeWorkers = 0;
+      const PRELOAD_CAP = 24;
+      const preloadMap = new Map();
+
+      function escapeHtml(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
 
       const lockOverlay = document.getElementById("lockOverlay");
       const appShell = document.getElementById("appShell");
@@ -848,12 +854,7 @@
 
       document.getElementById("lockOutBtn").addEventListener("click", () => {
         localStorage.removeItem(STORAGE_KEY);
-        for (const u of thumbCache.values()) URL.revokeObjectURL(u);
-        thumbCache.clear();
-        if (activeFullUrl) {
-          URL.revokeObjectURL(activeFullUrl);
-          activeFullUrl = null;
-        }
+        preloadMap.clear();
         location.reload();
       });
 
@@ -902,10 +903,10 @@
         const heroSub = document.getElementById("heroSub");
         if (activeAlbum === "hd1080" && manifests.hd1080) {
           heroTitle.textContent = "哈基米娘 1080P 重制专享相册";
-          heroSub.textContent = "原相册 29 张写真与 6 段早期视频 1080P 无损重制独立分栏 · 原版文件保持未动";
+          heroSub.textContent = "29 张写真 + 6 段视频 1080P 轻量高速重制 · 支持边下边播与智能预加载";
         } else {
           heroTitle.textContent = "哈基米娘私密相册 · 闲聊 & 闲聊3";
-          heroSub.textContent = "浏览器本地安全解密播放 · 已严格排除所有删除废稿";
+          heroSub.textContent = "极速直连边下边播 · 轻量化高清压缩 · 已严格排除所有删除废稿";
         }
 
         allItems = [
@@ -958,68 +959,12 @@
         return true;
       }
 
-      const observer = new IntersectionObserver(
-        (entries) => {
-          entries.forEach((entry) => {
-            if (!entry.isIntersecting) return;
-            const img = entry.target;
-            observer.unobserve(img);
-            enqueueThumb(img);
-          });
-        },
-        { rootMargin: "260px 0px" }
-      );
-
-      function enqueueThumb(img) {
-        const encPath = img.dataset.enc;
-        if (!encPath) return;
-        if (thumbCache.has(encPath)) {
-          applyThumb(img, thumbCache.get(encPath));
-          return;
-        }
-        thumbQueue.push({ img, encPath });
-        pumpQueue();
-      }
-
-      function applyThumb(img, url) {
-        img.src = url;
+      function markThumbReady(img) {
         img.classList.add("ready");
         if (img.parentElement) img.parentElement.classList.add("loaded");
       }
 
-      function pumpQueue() {
-        while (activeWorkers < 4 && thumbQueue.length > 0) {
-          const task = thumbQueue.shift();
-          if (thumbCache.has(task.encPath)) {
-            applyThumb(task.img, thumbCache.get(task.encPath));
-            continue;
-          }
-          if (queuedSet.has(task.encPath)) {
-            setTimeout(() => {
-              if (thumbCache.has(task.encPath)) applyThumb(task.img, thumbCache.get(task.encPath));
-            }, 300);
-            continue;
-          }
-          queuedSet.add(task.encPath);
-          activeWorkers++;
-          fetchAndDecrypt("./" + task.encPath, aesKey)
-            .then((plain) => {
-              const url = URL.createObjectURL(new Blob([plain], { type: "image/jpeg" }));
-              thumbCache.set(task.encPath, url);
-              applyThumb(task.img, url);
-            })
-            .catch(() => {})
-            .finally(() => {
-              queuedSet.delete(task.encPath);
-              activeWorkers--;
-              pumpQueue();
-            });
-        }
-      }
-
       function renderGrid() {
-        observer.disconnect();
-        thumbQueue.length = 0;
         visibleItems = allItems.filter(matchesFilter);
         const grid = document.getElementById("galleryGrid");
         const emptyState = document.getElementById("emptyState");
@@ -1030,28 +975,29 @@
           const card = document.createElement("article");
           card.className = "card";
           const isVideo = item.type === "video";
-          const encPath = isVideo ? item.posterEnc : item.thumbEnc;
+          const thumbPath = isVideo ? item.posterUrl : item.thumbUrl;
           const resBadge = Math.min(item.width, item.height) >= 1080 ? "1080P" : `${item.width}×${item.height}`;
           const topRight = isVideo ? `${resBadge} · ${item.duration}s` : resBadge;
           const sourceClass = item.source === "闲聊3" ? "badge-top-left chat3" : "badge-top-left";
 
           card.innerHTML = `
             <div class="thumb-wrap">
-              <img alt="${item.title}" data-enc="${encPath}" />
-              <span class="${sourceClass}">${item.source}</span>
-              <span class="badge-top-right">${topRight}</span>
+              <img alt="${escapeHtml(item.title)}" src="./${escapeHtml(thumbPath)}" loading="lazy" decoding="async" />
+              <span class="${sourceClass}">${escapeHtml(item.source)}</span>
+              <span class="badge-top-right">${escapeHtml(topRight)}</span>
               ${isVideo ? '<span class="play-pill">▶ 播放</span>' : ""}
             </div>
             <div class="card-body">
-              <div class="card-title">${String(item.index).padStart(2, "0")}. ${item.title}</div>
-              <div class="card-meta">${isVideo ? "MP4 视频" : (item.category === "still" ? "视频剧照" : "高清写真")} · ${item.size_mb} MB</div>
+              <div class="card-title">${String(item.index).padStart(2, "0")}. ${escapeHtml(item.title)}</div>
+              <div class="card-meta">${isVideo ? "MP4 视频" : (item.category === "still" ? "视频剧照" : "高清写真")} · ${escapeHtml(item.size_mb)} MB</div>
             </div>
           `;
           const imgEl = card.querySelector("img");
-          if (thumbCache.has(encPath)) {
-            applyThumb(imgEl, thumbCache.get(encPath));
+          if (imgEl.complete && imgEl.naturalWidth > 0) {
+            markThumbReady(imgEl);
           } else {
-            observer.observe(imgEl);
+            imgEl.addEventListener("load", () => markThumbReady(imgEl), { once: true });
+            imgEl.addEventListener("error", () => markThumbReady(imgEl), { once: true });
           }
           card.addEventListener("click", () => openLightbox(idx));
           grid.appendChild(card);
@@ -1067,11 +1013,52 @@
       const lbProgress = document.getElementById("lbProgress");
       const lbStage = document.getElementById("lbStage");
 
-      function cleanupLightboxMedia() {
-        if (activeAbort) {
-          activeAbort.abort();
-          activeAbort = null;
+      function cachePreload(url, record) {
+        if (preloadMap.has(url)) preloadMap.delete(url);
+        preloadMap.set(url, record);
+        while (preloadMap.size > PRELOAD_CAP) {
+          const oldestKey = preloadMap.keys().next().value;
+          preloadMap.delete(oldestKey);
         }
+      }
+
+      function ensureImagePreload(url) {
+        if (!url) return null;
+        if (preloadMap.has(url)) {
+          const existing = preloadMap.get(url);
+          cachePreload(url, existing);
+          return existing;
+        }
+        const loader = new Image();
+        const rec = { img: loader, loaded: false, error: false };
+        loader.decoding = "async";
+        loader.addEventListener("load", () => { rec.loaded = true; }, { once: true });
+        loader.addEventListener("error", () => { rec.error = true; }, { once: true });
+        loader.src = "./" + url;
+        cachePreload(url, rec);
+        return rec;
+      }
+
+      function preloadNeighbors(idx) {
+        if (!visibleItems.length) return;
+        const offsets = [1, -1, 2];
+        const seen = new Set([idx]);
+        for (const off of offsets) {
+          const nIdx = (idx + off + visibleItems.length) % visibleItems.length;
+          if (seen.has(nIdx)) continue;
+          seen.add(nIdx);
+          const neighbor = visibleItems[nIdx];
+          if (!neighbor) continue;
+          if (neighbor.type === "photo" && neighbor.fullUrl) {
+            ensureImagePreload(neighbor.fullUrl);
+          } else if (neighbor.type === "video" && neighbor.posterUrl) {
+            ensureImagePreload(neighbor.posterUrl);
+          }
+        }
+      }
+
+      function cleanupLightboxMedia() {
+        renderToken++;
         const vid = lbMediaSlot.querySelector("video");
         if (vid) {
           vid.pause();
@@ -1079,92 +1066,102 @@
           vid.load();
         }
         lbMediaSlot.innerHTML = "";
-        if (activeFullUrl) {
-          URL.revokeObjectURL(activeFullUrl);
-          activeFullUrl = null;
-        }
         lbProgress.classList.remove("active");
         lbProgress.textContent = "";
         lbDownload.classList.add("disabled");
         lbDownload.removeAttribute("href");
       }
 
-      async function renderLightboxItem() {
+      function renderLightboxItem() {
         const item = visibleItems[currentIndex];
         if (!item) return;
         cleanupLightboxMedia();
+        const myToken = renderToken;
 
         lbCaption.textContent = `${String(item.index).padStart(2, "0")}. ${item.title}`;
         lbMeta.textContent = `来源：${item.source} · ${item.width}×${item.height}${item.duration ? " · " + item.duration + "s" : ""} · ${item.size_mb} MB (${currentIndex + 1}/${visibleItems.length})`;
 
-        activeAbort = new AbortController();
-        const signal = activeAbort.signal;
-
         if (item.type === "video") {
-          const posterUrl = thumbCache.get(item.posterEnc) || "";
-          if (posterUrl) {
-            const pImg = document.createElement("img");
-            pImg.className = "lb-media";
-            pImg.src = posterUrl;
-            lbMediaSlot.appendChild(pImg);
-          }
-          lbProgress.classList.add("active");
-          lbProgress.textContent = `正在安全加载 0% · 0.0 / ${item.size_mb} MB`;
+          const vid = document.createElement("video");
+          vid.className = "lb-media";
+          vid.controls = true;
+          vid.playsInline = true;
+          vid.setAttribute("webkit-playsinline", "");
+          vid.autoplay = true;
+          vid.loop = true;
+          vid.preload = "auto";
+          if (item.posterUrl) vid.poster = "./" + item.posterUrl;
+          vid.src = "./" + item.videoUrl;
 
-          try {
-            const plain = await fetchAndDecrypt(
-              "./" + item.videoEnc,
-              aesKey,
-              (rec, tot) => {
-                const denom = tot || item.size_mb * 1048576;
-                const pct = Math.min(99, Math.round((rec / denom) * 100));
-                lbProgress.textContent = `正在安全加载 ${pct}% · ${(rec / 1048576).toFixed(1)} / ${item.size_mb} MB`;
-              },
-              signal
-            );
-            if (signal.aborted) return;
-            lbProgress.textContent = "正在准备播放...";
-            activeFullUrl = URL.createObjectURL(new Blob([plain], { type: "video/mp4" }));
-            lbMediaSlot.innerHTML = "";
-            const vid = document.createElement("video");
-            vid.className = "lb-media";
-            vid.src = activeFullUrl;
-            if (posterUrl) vid.poster = posterUrl;
-            vid.controls = true;
-            vid.playsInline = true;
-            vid.autoplay = true;
-            vid.loop = true;
-            lbMediaSlot.appendChild(vid);
+          const hideWait = () => {
+            if (renderToken !== myToken) return;
             lbProgress.classList.remove("active");
-            lbDownload.href = activeFullUrl;
-            lbDownload.setAttribute("download", item.filename);
-            lbDownload.classList.remove("disabled");
-          } catch (err) {
-            if (!signal.aborted) lbProgress.textContent = "视频加载失败，请重试";
-          }
+          };
+          vid.addEventListener("loadstart", () => {
+            if (renderToken !== myToken) return;
+            lbProgress.classList.add("active");
+            lbProgress.textContent = `正在缓冲播放 (${item.size_mb} MB · 支持边下边播)...`;
+          });
+          vid.addEventListener("waiting", () => {
+            if (renderToken !== myToken) return;
+            lbProgress.classList.add("active");
+            lbProgress.textContent = `正在缓冲 (${item.size_mb} MB)...`;
+          });
+          vid.addEventListener("loadeddata", hideWait);
+          vid.addEventListener("canplay", hideWait);
+          vid.addEventListener("playing", hideWait);
+          vid.addEventListener("error", () => {
+            if (renderToken !== myToken) return;
+            lbProgress.classList.add("active");
+            lbProgress.textContent = "视频加载失败，请重试";
+          });
+
+          lbMediaSlot.appendChild(vid);
+          vid.play().catch(() => {});
+
+          lbDownload.href = "./" + item.videoUrl;
+          lbDownload.setAttribute("download", item.filename);
+          lbDownload.classList.remove("disabled");
         } else {
-          const thumbUrl = thumbCache.get(item.thumbEnc) || "";
           const img = document.createElement("img");
           img.className = "lb-media";
-          if (thumbUrl) img.src = thumbUrl;
           img.alt = item.title;
-          lbMediaSlot.appendChild(img);
 
-          lbProgress.classList.add("active");
-          lbProgress.textContent = `正在解密原图 (${item.size_mb} MB)...`;
-          try {
-            const plain = await fetchAndDecrypt("./" + item.fullEnc, aesKey, null, signal);
-            if (signal.aborted) return;
-            activeFullUrl = URL.createObjectURL(new Blob([plain], { type: "image/jpeg" }));
-            img.src = activeFullUrl;
+          const cached = preloadMap.get(item.fullUrl);
+          if (cached && cached.loaded && !cached.error) {
+            cachePreload(item.fullUrl, cached);
+            img.src = "./" + item.fullUrl;
             lbProgress.classList.remove("active");
-            lbDownload.href = activeFullUrl;
-            lbDownload.setAttribute("download", item.filename);
-            lbDownload.classList.remove("disabled");
-          } catch {
-            if (!signal.aborted) lbProgress.textContent = "原图解密失败";
+          } else {
+            if (item.thumbUrl) img.src = "./" + item.thumbUrl;
+            lbProgress.classList.add("active");
+            lbProgress.textContent = `正在加载原图 (${item.size_mb} MB)...`;
+            const rec = ensureImagePreload(item.fullUrl);
+            if (rec) {
+              if (rec.loaded && !rec.error) {
+                img.src = "./" + item.fullUrl;
+                lbProgress.classList.remove("active");
+              } else {
+                rec.img.addEventListener("load", () => {
+                  if (renderToken !== myToken) return;
+                  img.src = "./" + item.fullUrl;
+                  lbProgress.classList.remove("active");
+                }, { once: true });
+                rec.img.addEventListener("error", () => {
+                  if (renderToken !== myToken) return;
+                  lbProgress.textContent = "原图加载失败，请重试";
+                }, { once: true });
+              }
+            }
           }
+
+          lbMediaSlot.appendChild(img);
+          lbDownload.href = "./" + item.fullUrl;
+          lbDownload.setAttribute("download", item.filename);
+          lbDownload.classList.remove("disabled");
         }
+
+        preloadNeighbors(currentIndex);
       }
 
       function openLightbox(idx) {

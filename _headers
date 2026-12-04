@@ -1,0 +1,11 @@
+/media/*
+  Cache-Control: public, max-age=2592000
+
+/vault/*
+  Cache-Control: no-cache
+
+/vault-1080p/*
+  Cache-Control: no-cache
+
+/index.html
+  Cache-Control: no-cache
