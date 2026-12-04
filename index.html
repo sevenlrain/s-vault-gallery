@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="robots" content="noindex, nofollow, noarchive" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
   <title>Private Vault</title>
   <style>
     :root {
@@ -724,10 +726,37 @@
         return btoa(bin);
       }
 
+      function safeGetStorage(k) {
+        try { return localStorage.getItem(k); } catch { return null; }
+      }
+
+      function safeSetStorage(k, v) {
+        try { localStorage.setItem(k, v); } catch {}
+      }
+
+      function safeRemoveStorage(k) {
+        try { localStorage.removeItem(k); } catch {}
+      }
+
+      function withNoCache(url) {
+        return url + (url.includes("?") ? "&" : "?") + "_t=" + Date.now();
+      }
+
+      function makeTaggedError(msg, tag) {
+        const err = new Error(msg);
+        if (tag) err[tag] = true;
+        return err;
+      }
+
       async function loadConfig() {
         if (vaultConfig) return vaultConfig;
-        const res = await fetch("./vault/config.json", { cache: "no-store" });
-        if (!res.ok) throw new Error("配置加载失败");
+        let res;
+        try {
+          res = await fetch(withNoCache("./vault/config.json"), { cache: "no-store" });
+        } catch {
+          throw makeTaggedError("无法连接相册服务器（网络超时或无法访问 github.io）", "isNetwork");
+        }
+        if (!res.ok) throw makeTaggedError(`配置加载失败 (${res.status})`, "isNetwork");
         vaultConfig = await res.json();
         return vaultConfig;
       }
@@ -756,43 +785,74 @@
       }
 
       async function fetchAndDecrypt(url, key, onProgress, signal) {
-        const res = await fetch(url, { signal });
-        if (!res.ok) throw new Error(`加载失败 (${res.status})`);
-        let buf;
-        const total = Number(res.headers.get("content-length") || 0);
-        if (onProgress && res.body) {
-          const reader = res.body.getReader();
-          const chunks = [];
-          let received = 0;
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            chunks.push(value);
-            received += value.byteLength;
-            onProgress(received, total);
-          }
-          const combined = new Uint8Array(received);
-          let offset = 0;
-          for (const c of chunks) {
-            combined.set(c, offset);
-            offset += c.byteLength;
-          }
-          buf = combined.buffer;
-        } else {
-          buf = await res.arrayBuffer();
+        let res;
+        try {
+          res = await fetch(withNoCache(url), { cache: "no-store", signal });
+        } catch {
+          throw makeTaggedError("无法连接相册服务器（网络超时或被拦截）", "isNetwork");
         }
-        const iv = new Uint8Array(buf, 0, 12);
-        const cipher = new Uint8Array(buf, 12);
-        return crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+        if (!res.ok) throw makeTaggedError(`加载失败 (${res.status})`, "isNetwork");
+        let buf;
+        try {
+          const total = Number(res.headers.get("content-length") || 0);
+          if (onProgress && res.body) {
+            const reader = res.body.getReader();
+            const chunks = [];
+            let received = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              chunks.push(value);
+              received += value.byteLength;
+              onProgress(received, total);
+            }
+            const combined = new Uint8Array(received);
+            let offset = 0;
+            for (const c of chunks) {
+              combined.set(c, offset);
+              offset += c.byteLength;
+            }
+            buf = combined.buffer;
+          } else {
+            buf = await res.arrayBuffer();
+          }
+        } catch {
+          throw makeTaggedError("相册目录下载中断，请检查网络后重试", "isNetwork");
+        }
+        try {
+          const iv = new Uint8Array(buf, 0, 12);
+          const cipher = new Uint8Array(buf, 12);
+          return await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+        } catch {
+          throw makeTaggedError("密码校验失败", "isDecrypt");
+        }
+      }
+
+      function isValidManifest(m) {
+        if (!m || !Array.isArray(m.photos) || !Array.isArray(m.videos)) return false;
+        if (m.photos.length > 0) {
+          const p = m.photos[0];
+          if (!p || typeof p.thumbUrl !== "string" || typeof p.fullUrl !== "string") return false;
+        }
+        if (m.videos.length > 0) {
+          const v = m.videos[0];
+          if (!v || typeof v.posterUrl !== "string" || typeof v.videoUrl !== "string") return false;
+        }
+        return true;
       }
 
       async function unlockWithKey(candidateKey) {
         const cfg = await loadConfig();
         const plainOrig = await fetchAndDecrypt("./" + cfg.manifest, candidateKey);
-        manifests.orig = JSON.parse(new TextDecoder().decode(plainOrig));
+        const parsedOrig = JSON.parse(new TextDecoder().decode(plainOrig));
+        if (!isValidManifest(parsedOrig)) {
+          throw makeTaggedError("检测到旧缓存目录格式，请刷新页面重试", "isSchema");
+        }
+        manifests.orig = parsedOrig;
         try {
           const plainHd = await fetchAndDecrypt("./vault-1080p/manifest.enc", candidateKey);
-          manifests.hd1080 = JSON.parse(new TextDecoder().decode(plainHd));
+          const parsedHd = JSON.parse(new TextDecoder().decode(plainHd));
+          manifests.hd1080 = isValidManifest(parsedHd) ? parsedHd : null;
         } catch {
           manifests.hd1080 = null;
         }
@@ -810,7 +870,7 @@
           lockErr.textContent = "请使用 HTTPS 或现代浏览器打开此页面";
           return;
         }
-        const saved = localStorage.getItem(STORAGE_KEY);
+        const saved = safeGetStorage(STORAGE_KEY);
         if (!saved) return;
         unlockBtn.disabled = true;
         unlockBtn.textContent = "自动解锁中...";
@@ -818,8 +878,14 @@
           const rawKey = b64ToBytes(saved);
           const key = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]);
           await unlockWithKey(key);
-        } catch {
-          localStorage.removeItem(STORAGE_KEY);
+        } catch (err) {
+          if (err && err.isDecrypt) {
+            safeRemoveStorage(STORAGE_KEY);
+          } else if (err && err.isNetwork) {
+            lockErr.textContent = "无法连接相册服务器（当前网络可能无法直连 GitHub Pages），请切换网络或开启代理后重试";
+          } else if (err && err.isSchema) {
+            lockErr.textContent = err.message;
+          }
           unlockBtn.disabled = false;
           unlockBtn.textContent = "解锁相册";
         }
@@ -842,18 +908,24 @@
           await unlockWithKey(key);
           if (rememberChk.checked) {
             const raw = new Uint8Array(await crypto.subtle.exportKey("raw", key));
-            localStorage.setItem(STORAGE_KEY, bytesToB64(raw));
+            safeSetStorage(STORAGE_KEY, bytesToB64(raw));
           }
-        } catch {
-          lockErr.textContent = "密码错误，请重试";
+        } catch (err) {
+          if (err && err.isNetwork) {
+            lockErr.textContent = "无法连接相册服务器（国内移动网络直连 github.io 可能超时或被拦截），请切换网络/代理后重试";
+          } else if (err && err.isDecrypt) {
+            lockErr.textContent = "密码错误，请重试";
+            passInput.select();
+          } else {
+            lockErr.textContent = (err && err.message) ? err.message : "解锁失败，请刷新页面重试";
+          }
           unlockBtn.disabled = false;
           unlockBtn.textContent = "解锁相册";
-          passInput.select();
         }
       });
 
       document.getElementById("lockOutBtn").addEventListener("click", () => {
-        localStorage.removeItem(STORAGE_KEY);
+        safeRemoveStorage(STORAGE_KEY);
         preloadMap.clear();
         location.reload();
       });
@@ -997,7 +1069,15 @@
             markThumbReady(imgEl);
           } else {
             imgEl.addEventListener("load", () => markThumbReady(imgEl), { once: true });
-            imgEl.addEventListener("error", () => markThumbReady(imgEl), { once: true });
+            imgEl.addEventListener("error", () => {
+              if (!imgEl.dataset.retried) {
+                imgEl.dataset.retried = "1";
+                const sep = imgEl.src.includes("?") ? "&" : "?";
+                imgEl.src = imgEl.src + sep + "retry=1";
+              } else {
+                markThumbReady(imgEl);
+              }
+            });
           }
           card.addEventListener("click", () => openLightbox(idx));
           grid.appendChild(card);
@@ -1024,17 +1104,25 @@
 
       function ensureImagePreload(url) {
         if (!url) return null;
+        let retryBuster = false;
         if (preloadMap.has(url)) {
           const existing = preloadMap.get(url);
-          cachePreload(url, existing);
-          return existing;
+          if (!existing.error) {
+            cachePreload(url, existing);
+            return existing;
+          }
+          preloadMap.delete(url);
+          retryBuster = true;
         }
         const loader = new Image();
         const rec = { img: loader, loaded: false, error: false };
         loader.decoding = "async";
         loader.addEventListener("load", () => { rec.loaded = true; }, { once: true });
-        loader.addEventListener("error", () => { rec.error = true; }, { once: true });
-        loader.src = "./" + url;
+        loader.addEventListener("error", () => {
+          rec.error = true;
+          if (preloadMap.get(url) === rec) preloadMap.delete(url);
+        }, { once: true });
+        loader.src = "./" + url + (retryBuster ? (url.includes("?") ? "&" : "?") + "_r=" + Date.now() : "");
         cachePreload(url, rec);
         return rec;
       }
@@ -1086,10 +1174,13 @@
           vid.className = "lb-media";
           vid.controls = true;
           vid.playsInline = true;
+          vid.setAttribute("playsinline", "");
           vid.setAttribute("webkit-playsinline", "");
+          vid.setAttribute("x5-playsinline", "true");
+          vid.setAttribute("x5-video-player-type", "h5-page");
           vid.autoplay = true;
           vid.loop = true;
-          vid.preload = "auto";
+          vid.preload = "metadata";
           if (item.posterUrl) vid.poster = "./" + item.posterUrl;
           vid.src = "./" + item.videoUrl;
 
@@ -1107,17 +1198,18 @@
             lbProgress.classList.add("active");
             lbProgress.textContent = `正在缓冲 (${item.size_mb} MB)...`;
           });
+          vid.addEventListener("loadedmetadata", hideWait);
           vid.addEventListener("loadeddata", hideWait);
           vid.addEventListener("canplay", hideWait);
           vid.addEventListener("playing", hideWait);
           vid.addEventListener("error", () => {
             if (renderToken !== myToken) return;
             lbProgress.classList.add("active");
-            lbProgress.textContent = "视频加载失败，请重试";
+            lbProgress.textContent = "视频加载失败（请检查网络，或点击右上角保存后本地播放）";
           });
 
           lbMediaSlot.appendChild(vid);
-          vid.play().catch(() => {});
+          vid.play().catch(() => { hideWait(); });
 
           lbDownload.href = "./" + item.videoUrl;
           lbDownload.setAttribute("download", item.filename);
@@ -1149,7 +1241,9 @@
                 }, { once: true });
                 rec.img.addEventListener("error", () => {
                   if (renderToken !== myToken) return;
-                  lbProgress.textContent = "原图加载失败，请重试";
+                  preloadMap.delete(item.fullUrl);
+                  lbProgress.classList.add("active");
+                  lbProgress.textContent = "原图加载失败，请检查网络后重新点开";
                 }, { once: true });
               }
             }
