@@ -903,7 +903,7 @@
         const heroSub = document.getElementById("heroSub");
         if (activeAlbum === "hd1080" && manifests.hd1080) {
           heroTitle.textContent = "哈基米娘 1080P 重制专享相册";
-          heroSub.textContent = "29 张写真 + 6 段视频 1080P 轻量高速重制 · 支持边下边播与智能预加载";
+          heroSub.textContent = `${manifest.photos.length} 张写真 + ${manifest.videos.length} 段视频 1080P 轻量高速重制 · 支持边下边播与智能预加载`;
         } else {
           heroTitle.textContent = "哈基米娘私密相册 · 闲聊 & 闲聊3";
           heroSub.textContent = "极速直连边下边播 · 轻量化高清压缩 · 已严格排除所有删除废稿";
