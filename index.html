@@ -245,6 +245,38 @@
       background: rgba(244, 152, 196, 0.25);
     }
 
+    .album-switcher {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    button.album-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--muted);
+      padding: 8px 15px;
+      border-radius: 999px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    button.album-btn:hover {
+      color: var(--text);
+      border-color: var(--accent-lav);
+    }
+
+    button.album-btn.active {
+      color: #0d0f1a;
+      background: linear-gradient(110deg, #6fb6ff, var(--accent-lav));
+      border-color: transparent;
+      box-shadow: 0 6px 18px rgba(111, 182, 255, 0.28);
+    }
+
     nav.filter-bar {
       position: sticky;
       top: 0;
@@ -596,8 +628,9 @@
     <header class="hero">
       <div class="hero-card">
         <div>
-          <h1 class="hero-title">哈基米娘私密相册 · 闲聊 & 闲聊3</h1>
-          <p class="hero-sub">浏览器本地安全解密播放 · 已严格排除所有删除废稿</p>
+          <h1 class="hero-title" id="heroTitle">哈基米娘私密相册 · 闲聊 & 闲聊3</h1>
+          <p class="hero-sub" id="heroSub">浏览器本地安全解密播放 · 已严格排除所有删除废稿</p>
+          <div class="album-switcher" id="albumSwitcher"></div>
         </div>
         <div class="hero-right">
           <span class="stat-pill" id="statVideos"></span>
@@ -646,6 +679,8 @@
       const STORAGE_KEY = "sv_key_v1";
       let vaultConfig = null;
       let aesKey = null;
+      let manifests = { orig: null, hd1080: null };
+      let activeAlbum = "orig";
       let manifest = null;
       let allItems = [];
       let visibleItems = [];
@@ -747,10 +782,20 @@
 
       async function unlockWithKey(candidateKey) {
         const cfg = await loadConfig();
-        const plainBuf = await fetchAndDecrypt("./" + cfg.manifest, candidateKey);
-        const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+        const plainOrig = await fetchAndDecrypt("./" + cfg.manifest, candidateKey);
+        manifests.orig = JSON.parse(new TextDecoder().decode(plainOrig));
+        try {
+          const plainHd = await fetchAndDecrypt("./vault-1080p/manifest.enc", candidateKey);
+          manifests.hd1080 = JSON.parse(new TextDecoder().decode(plainHd));
+        } catch {
+          manifests.hd1080 = null;
+        }
         aesKey = candidateKey;
-        manifest = parsed;
+        if (location.hash === "#1080p" && manifests.hd1080) {
+          activeAlbum = "hd1080";
+        } else {
+          activeAlbum = "orig";
+        }
         showApp();
       }
 
@@ -812,9 +857,56 @@
         location.reload();
       });
 
+      function renderAlbumSwitcher() {
+        const switcher = document.getElementById("albumSwitcher");
+        if (!switcher) return;
+        switcher.innerHTML = "";
+        const defs = [
+          {
+            key: "orig",
+            label: `📂 原版相册 (${manifests.orig ? manifests.orig.photos.length + manifests.orig.videos.length : 0})`,
+            hash: "#orig",
+          },
+        ];
+        if (manifests.hd1080) {
+          defs.push({
+            key: "hd1080",
+            label: `✨ 1080P 重制专享 (${manifests.hd1080.photos.length + manifests.hd1080.videos.length})`,
+            hash: "#1080p",
+          });
+        }
+        defs.forEach((d) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "album-btn" + (activeAlbum === d.key ? " active" : "");
+          btn.textContent = d.label;
+          btn.addEventListener("click", () => {
+            if (activeAlbum === d.key) return;
+            activeAlbum = d.key;
+            activeFilter = "all";
+            searchTerm = "";
+            document.getElementById("searchInput").value = "";
+            history.replaceState(null, "", d.hash);
+            showApp();
+          });
+          switcher.appendChild(btn);
+        });
+      }
+
       function showApp() {
         lockOverlay.style.display = "none";
         appShell.classList.add("visible");
+
+        manifest = (activeAlbum === "hd1080" && manifests.hd1080) ? manifests.hd1080 : manifests.orig;
+        const heroTitle = document.getElementById("heroTitle");
+        const heroSub = document.getElementById("heroSub");
+        if (activeAlbum === "hd1080" && manifests.hd1080) {
+          heroTitle.textContent = "哈基米娘 1080P 重制专享相册";
+          heroSub.textContent = "原相册 29 张写真与 6 段早期视频 1080P 无损重制独立分栏 · 原版文件保持未动";
+        } else {
+          heroTitle.textContent = "哈基米娘私密相册 · 闲聊 & 闲聊3";
+          heroSub.textContent = "浏览器本地安全解密播放 · 已严格排除所有删除废稿";
+        }
 
         allItems = [
           ...manifest.videos.map((v) => ({ ...v, type: "video", category: "video" })),
@@ -823,6 +915,7 @@
 
         document.getElementById("statVideos").innerHTML = `<b>${manifest.videos.length}</b> 段视频`;
         document.getElementById("statPhotos").innerHTML = `<b>${manifest.photos.length}</b> 张高清图`;
+        renderAlbumSwitcher();
         renderTabs();
         renderGrid();
       }
@@ -925,6 +1018,8 @@
       }
 
       function renderGrid() {
+        observer.disconnect();
+        thumbQueue.length = 0;
         visibleItems = allItems.filter(matchesFilter);
         const grid = document.getElementById("galleryGrid");
         const emptyState = document.getElementById("emptyState");
@@ -936,7 +1031,7 @@
           card.className = "card";
           const isVideo = item.type === "video";
           const encPath = isVideo ? item.posterEnc : item.thumbEnc;
-          const resBadge = item.height >= 1900 ? "1080P" : `${item.width}×${item.height}`;
+          const resBadge = Math.min(item.width, item.height) >= 1080 ? "1080P" : `${item.width}×${item.height}`;
           const topRight = isVideo ? `${resBadge} · ${item.duration}s` : resBadge;
           const sourceClass = item.source === "闲聊3" ? "badge-top-left chat3" : "badge-top-left";
 
